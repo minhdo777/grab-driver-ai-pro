@@ -1,0 +1,131 @@
+
+workflows:
+  grab-driver-ai-pro-unsigned:
+    name: Grab Driver AI Pro - Unsigned IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+
+    environment:
+      xcode: latest
+
+    scripts:
+      - name: Prepare source code
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+
+          # Nếu repository chỉ chứa ZIP thì tự giải nén
+          if ! find . -name "*.xcodeproj" -print -quit | grep -q .; then
+            ZIP_FILE=$(find . -maxdepth 2 -name "GrabDriverAIPro*.zip" -print -quit)
+            if [ -n "$ZIP_FILE" ]; then
+              mkdir -p source
+              unzip -oq "$ZIP_FILE" -d source
+            fi
+          fi
+
+          PROJECT=$(find "$CM_BUILD_DIR" -name "*.xcodeproj" -print -quit)
+          WORKSPACE=$(find "$CM_BUILD_DIR" -name "*.xcworkspace" -print -quit)
+
+          if [ -z "$PROJECT" ] && [ -z "$WORKSPACE" ]; then
+            echo "ERROR: Không tìm thấy Xcode project hoặc workspace."
+            exit 1
+          fi
+
+          if [ -n "$WORKSPACE" ]; then
+            echo "BUILD_CONTAINER=workspace" >> "$CM_ENV"
+            echo "BUILD_PATH=$WORKSPACE" >> "$CM_ENV"
+          else
+            echo "BUILD_CONTAINER=project" >> "$CM_ENV"
+            echo "BUILD_PATH=$PROJECT" >> "$CM_ENV"
+          fi
+
+          echo "Found: ${WORKSPACE:-$PROJECT}"
+          xcodebuild -version
+
+      - name: Detect Xcode scheme
+        script: |
+          set -e
+
+          if [ "$BUILD_CONTAINER" = "workspace" ]; then
+            xcodebuild -list -json -workspace "$BUILD_PATH" > /tmp/project-list.json
+          else
+            xcodebuild -list -json -project "$BUILD_PATH" > /tmp/project-list.json
+          fi
+
+          python3 - <<'PY'
+          import json, os
+          with open("/tmp/project-list.json") as f:
+              data = json.load(f)
+          obj = next(iter(data.values()))
+          schemes = obj.get("schemes", [])
+          if not schemes:
+              raise SystemExit("ERROR: Không tìm thấy scheme. Cần tạo shared scheme trong Xcode.")
+          preferred = next((s for s in schemes if "GrabDriverAIPro" in s), schemes[0])
+          with open(os.environ["CM_ENV"], "a") as f:
+              f.write("XCODE_SCHEME=" + preferred + "\n")
+          print("Selected scheme:", preferred)
+          PY
+
+      - name: Build unsigned iOS app
+        script: |
+          set -o pipefail
+          mkdir -p "$CM_BUILD_DIR/output"
+
+          if [ "$BUILD_CONTAINER" = "workspace" ]; then
+            xcodebuild \
+              -workspace "$BUILD_PATH" \
+              -scheme "$XCODE_SCHEME" \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$CM_BUILD_DIR/DerivedData" \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              clean build | tee "$CM_BUILD_DIR/output/build.log"
+          else
+            xcodebuild \
+              -project "$BUILD_PATH" \
+              -scheme "$XCODE_SCHEME" \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$CM_BUILD_DIR/DerivedData" \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              clean build | tee "$CM_BUILD_DIR/output/build.log"
+          fi
+
+      - name: Package unsigned IPA
+        script: |
+          set -e
+
+          APP=$(find "$CM_BUILD_DIR/DerivedData/Build/Products/Release-iphoneos" \
+            -maxdepth 1 -name "*.app" -print -quit)
+
+          if [ -z "$APP" ]; then
+            echo "ERROR: Build không tạo ra ứng dụng .app."
+            exit 1
+          fi
+
+          rm -rf "$CM_BUILD_DIR/Payload"
+          mkdir -p "$CM_BUILD_DIR/Payload"
+          cp -R "$APP" "$CM_BUILD_DIR/Payload/"
+
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" \
+            "$APP/Info.plist"
+
+          cd "$CM_BUILD_DIR"
+          /usr/bin/zip -qry output/GrabDriverAIPro.ipa Payload
+
+          unzip -t output/GrabDriverAIPro.ipa
+          unzip -l output/GrabDriverAIPro.ipa
+
+          echo "SUCCESS: IPA archive created."
+          ls -lh output/GrabDriverAIPro.ipa
+
+    artifacts:
+      - output/GrabDriverAIPro.ipa
+      - output/build.log
+      - DerivedData/Build/Products/Release-iphoneos/*.app
