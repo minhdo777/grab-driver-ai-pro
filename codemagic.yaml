@@ -1,0 +1,57 @@
+workflows:
+  grab-driver-ai-pro-unsigned:
+    name: Grab Driver AI Pro - Unsigned IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Prepare source
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          mkdir -p output
+          # Có ZIP thì lấy bản phiên bản cao nhất, không có thì dùng mã trong repo
+          ZIP=$(ls GrabDriverAIPro*.zip 2>/dev/null | sort -V | tail -1 || true)
+          SRC="$CM_BUILD_DIR"
+          if [ -n "$ZIP" ]; then
+            SRC="$CM_BUILD_DIR/source"
+            rm -rf "$SRC"
+            unzip -oq "$ZIP" -d "$SRC"
+          fi
+          test -d "$SRC/GrabDriverAIPro.xcodeproj" || { echo "ERROR: không thấy GrabDriverAIPro.xcodeproj"; exit 1; }
+          echo "SRC=$SRC" >> "$CM_ENV"
+          echo "Nguồn: ${ZIP:-repo}"
+          xcodebuild -version
+
+      - name: Unit tests
+        script: |
+          set -euo pipefail
+          cd "$SRC"
+          swift test 2>&1 | tee "$CM_BUILD_DIR/output/test.log"
+
+      - name: Build unsigned app
+        script: |
+          set -euo pipefail
+          cd "$SRC"
+          xcodebuild -project GrabDriverAIPro.xcodeproj -target GrabDriverAIPro \
+            -configuration Release -sdk iphoneos \
+            SYMROOT="$CM_BUILD_DIR/build" CODE_SIGNING_ALLOWED=NO \
+            clean build 2>&1 | tee "$CM_BUILD_DIR/output/build.log"
+
+      - name: Package IPA
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          APP="build/Release-iphoneos/GrabDriverAIPro.app"
+          test -d "$APP" || { echo "ERROR: build không tạo ra .app"; exit 1; }
+          rm -rf Payload output/*.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+          /usr/bin/zip -qry "output/GrabDriverAIPro-$VER-unsigned.ipa" Payload
+          unzip -tq output/*.ipa
+          ls -lh output
+    artifacts:
+      - output/*.ipa
+      - output/*.log
